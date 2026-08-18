@@ -250,6 +250,56 @@ bool s1ap_nas_transport::handle_uplink_nas_transport(const asn1::s1ap::ul_nas_tr
                 msg_encrypted == true ? "yes" : "no");
 
   switch (msg_type) {
+    case LIBLTE_MME_MSG_TYPE_UPLINK_NAS_TRANSPORT: {
+      // SMS uplink from the UE: the NAS container holds a CP message (CP-ACK / CP-DATA / CP-ERROR)
+      LIBLTE_MME_UPLINK_NAS_TRANSPORT_MSG_STRUCT ul_nas;
+      liblte_mme_unpack_uplink_nas_transport_msg((LIBLTE_BYTE_MSG_STRUCT*)nas_msg.get(), &ul_nas);
+      uint8_t* cp     = ul_nas.nas_msg.msg;
+      uint32_t cp_len = ul_nas.nas_msg.N_bytes;
+      m_logger.info(cp, cp_len, "UL NAS: SMS (CP layer)");
+      uint8_t cp_mt = (cp_len >= 2) ? cp[1] : 0xFF; // CP-DATA=0x01, CP-ACK=0x04, CP-ERROR=0x10
+      if (cp_mt == 0x04) {
+        m_logger.info("SMS UL<< CP-ACK");
+        srsran::console("SMS UL<< CP-ACK (UE acknowledged our CP-DATA)\n");
+      } else if (cp_mt == 0x10) {
+        m_logger.info("SMS UL<< CP-ERROR cause 0x%02x", (cp_len >= 3) ? cp[2] : 0);
+        srsran::console("SMS UL<< CP-ERROR (UE rejected at CP layer, cause 0x%02x)\n", (cp_len >= 3) ? cp[2] : 0);
+        // Fail fast: unblock the delivery worker instead of making it wait the full ack timeout.
+        nas::notify_sms_ack(nas_ctx->m_emm_ctx.imsi, 0xFF, false);
+      } else if (cp_mt == 0x01) {
+        // The UE sent a CP-DATA. TS 24.011 requires the network to CP-ACK it; otherwise the CP
+        // transaction never closes, the UE retransmits, and the TI stays occupied -> next network
+        // CP-DATA is rejected with CP-cause 81 (invalid TI). The TI flag identifies the originator:
+        // we respond with the opposite flag from the one the UE used.
+        uint8_t ti_value  = (cp[0] >> 4) & 0x07;
+        uint8_t rx_flag   = (cp[0] >> 7) & 0x01;
+        uint8_t resp_flag = 1 - rx_flag; // UE-originated (MO) -> we reply flag 1; network-orig (MT) -> flag 0
+        nas_ctx->send_cp_ack(ti_value, resp_flag);
+        // CP-DATA: cp[2]=CP-UD length, cp[3]=RP first octet -> RP-MTI in low 3 bits
+        uint8_t rp_mti = (cp_len >= 4) ? (cp[3] & 0x07) : 0xFF;
+        if (rp_mti == 0x00) {
+          // Mobile-originated SMS (RP-DATA ms->n carrying an SMS-SUBMIT)
+          m_logger.info("SMS UL<< RP-DATA (mobile-originated SUBMIT)");
+          srsran::console("SMS UL<< RP-DATA (mobile-originated SUBMIT)\n");
+          nas_ctx->handle_mo_sms(cp, cp_len, ti_value, resp_flag);
+        } else if (rp_mti == 0x02) {
+          uint8_t rp_mr = (cp_len >= 5) ? cp[4] : 0xFF; // echoed RP-Message-Reference of our SMS-DELIVER
+          m_logger.info("SMS UL<< RP-ACK (RP-MR=%d)", rp_mr);
+          srsran::console("SMS UL<< RP-ACK (MT delivery CONFIRMED end-to-end, RP-MR=%d)\n", rp_mr);
+          nas::notify_sms_ack(nas_ctx->m_emm_ctx.imsi, rp_mr, true);
+        } else if (rp_mti == 0x04) {
+          uint8_t rp_mr = (cp_len >= 5) ? cp[4] : 0xFF;
+          m_logger.info("SMS UL<< RP-ERROR (RP-MR=%d)", rp_mr);
+          srsran::console("SMS UL<< RP-ERROR (MT content rejected -- suspect RP-OA/TPDU, RP-MR=%d)\n", rp_mr);
+          nas::notify_sms_ack(nas_ctx->m_emm_ctx.imsi, rp_mr, false);
+        } else {
+          srsran::console("SMS UL<< CP-DATA (RP-MTI=%d)\n", rp_mti);
+        }
+      } else {
+        srsran::console("SMS: <- UL NAS Transport, unrecognised CP type 0x%02x\n", cp_mt);
+      }
+      break;
+    }
     case LIBLTE_MME_MSG_TYPE_ATTACH_REQUEST:
       m_logger.info("UL NAS: Attach Request");
       srsran::console("UL NAS: Attach Resquest\n");

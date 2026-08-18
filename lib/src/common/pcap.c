@@ -47,6 +47,7 @@ FILE* DLT_PCAP_Open(uint32_t DLT, const char* fileName)
 
   /* Write the file header */
   fwrite(&file_header, sizeof(pcap_hdr_t), 1, fd);
+  fflush(fd); /* flush header now so the file is non-empty while the process runs */
 
   return fd;
 }
@@ -341,6 +342,7 @@ int LTE_PCAP_S1AP_WritePDU(FILE* fd, S1AP_Context_Info_t* context, const unsigne
   /* Now write everything to the file                            */
   fwrite(&packet_header, sizeof(pcaprec_hdr_t), 1, fd);
   fwrite(PDU, 1, length, fd);
+  fflush(fd); /* flush each S1AP PDU so the capture is live, not lost on kill -9 */
 
   return 1;
 }

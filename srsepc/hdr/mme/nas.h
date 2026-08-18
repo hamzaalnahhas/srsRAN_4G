@@ -29,6 +29,12 @@
 #include "srsran/interfaces/epc_interfaces.h"
 #include "srsran/srslog/srslog.h"
 #include <netinet/sctp.h>
+#include <condition_variable>
+#include <ctime>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <vector>
 
 namespace srsepc {
 
@@ -152,11 +158,71 @@ typedef struct {
   mme_interface_nas*  mme;
 } nas_if_t;
 
+// A store-and-forward SMS awaiting delivery to an offline subscriber (persisted).
+struct queued_sms_t {
+  std::string sender_msisdn;
+  std::string text;
+  uint64_t    scts;         // epoch seconds of original submission (preserved for TP-SCTS)
+  int         attempts = 0; // failed delivery attempts (bounded; not persisted)
+};
+
+// A message being delivered NOW to an attached subscriber. Transient (never persisted); the
+// persistent store-and-forward queue is never touched on the immediate-delivery path.
+struct outbox_sms_t {
+  uint64_t    imsi;
+  std::string sender_msisdn;
+  std::string text;
+  uint64_t    scts;
+  int         attempts = 0;
+};
+
 class nas
 {
 public:
   nas(const nas_init_t& args, const nas_if_t& itf);
   void reset();
+
+  // --- Mobile-terminated SMS (network -> UE), carried over NAS (TS 24.011 / 23.040) ---
+  bool            send_mt_sms(const std::string& text, const std::string& sender, const std::string& smsc, uint64_t scts = 0);
+  bool            send_cp_ack(uint8_t ti_value, uint8_t ti_flag);
+  bool            handle_mo_sms(const uint8_t* cp, uint32_t cp_len, uint8_t ti_value, uint8_t resp_flag);
+  bool            send_cp_message(const uint8_t* cp, uint32_t cp_len);
+  void            deliver_queued_sms(); // on attach: wake the delivery worker for this subscriber
+  static uint32_t build_sms_cpdata(const std::string& text,
+                                   const std::string& sender,
+                                   const std::string& smsc,
+                                   uint8_t            cp_ti,
+                                   uint8_t            rp_mr,
+                                   uint64_t           scts,
+                                   uint8_t*           out);
+  static void start_sms_listener();
+  static void sms_listener_thread();
+  static void sms_delivery_worker(); // single SMSC engine: sequential send + await RP-ACK
+  // Send one message to an attached UE and block for its RP-ACK. 1=ack, 0=timeout, 2=error, -1=send failed.
+  static int  sms_deliver_one(nas* dest, uint64_t imsi, const std::string& sender, const std::string& text,
+                              uint64_t scts);
+  static void load_sms_routing();
+  static void load_sms_queue();
+  static void persist_sms_queue();                                        // caller must hold m_sms_mutex
+  static void route_mo_sms(uint64_t from_imsi, const std::string& to_msisdn, const std::string& text, uint64_t scts);
+  // Enqueue for delivery: deliver now if the IMSI is attached, else store-and-forward. Wakes the worker.
+  static void deliver_or_queue(uint64_t dest_imsi, const std::string& sender_msisdn, const std::string& text,
+                               uint64_t scts);
+  // Called from the S1AP RX thread when an RP-ACK / RP-ERROR / CP-ERROR arrives; signals the worker.
+  static void notify_sms_ack(uint64_t imsi, uint8_t rp_mr, bool success);
+  uint8_t m_sms_cp_ti = 0; // per-UE CP transaction identifier (0..6), network-originated
+  uint8_t m_sms_rp_mr = 0; // per-UE RP message reference
+  static std::map<std::string, uint64_t>                m_msisdn_to_imsi;
+  static std::map<uint64_t, std::string>                m_imsi_to_msisdn;
+  static std::map<uint64_t, std::vector<queued_sms_t> > m_sms_queue;     // persistent store-and-forward
+  static std::deque<outbox_sms_t>                       m_sms_outbox;    // transient deliver-now (not persisted)
+  static std::map<uint64_t, int>                        m_sms_attach_budget; // per-attach delivery cap, per IMSI
+  static std::mutex                                     m_sms_mutex;
+  static std::condition_variable                        m_sms_work_cv; // "queue has new work / UE attached"
+  static std::condition_variable                        m_sms_ack_cv;  // "RP-ACK/ERROR arrived for awaited msg"
+  static uint64_t                                       m_sms_ack_imsi;  // IMSI the worker is awaiting (0 = none)
+  static uint8_t                                        m_sms_ack_mr;    // RP-MR the worker is awaiting
+  static int                                            m_sms_ack_state; // 0 pending, 1 acked, 2 error
 
   /***********************
    * Initial UE messages *
