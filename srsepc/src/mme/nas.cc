@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fstream>
+#include <pwd.h>
 #include <mutex>
 #include <sys/stat.h>
 #include <thread>
@@ -1539,6 +1540,111 @@ static int nas_bcd(const std::string& num, uint8_t* out)
   return o;
 }
 
+// ---- Encoding helpers for UCS-2 (non-Latin, e.g. Arabic) SMS ----
+// Text arrives as UTF-8. If it is pure 7-bit ASCII we keep the existing GSM-7 default-alphabet
+// path unchanged; anything with a byte >= 0x80 is carried as UCS-2 (UTF-16BE, TP-DCS 0x08).
+static bool sms_is_ascii(const std::string& s)
+{
+  for (size_t i = 0; i < s.size(); i++) {
+    if ((unsigned char)s[i] > 0x7F) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Decode UTF-8 into Unicode code points; malformed bytes map to U+FFFD.
+static std::vector<uint32_t> sms_utf8_decode(const std::string& s)
+{
+  std::vector<uint32_t> cps;
+  size_t                i = 0, n = s.size();
+  while (i < n) {
+    unsigned char c = (unsigned char)s[i];
+    uint32_t      cp;
+    int           extra;
+    if (c < 0x80) {
+      cp = c;        extra = 0;
+    } else if ((c & 0xE0) == 0xC0) {
+      cp = c & 0x1F; extra = 1;
+    } else if ((c & 0xF0) == 0xE0) {
+      cp = c & 0x0F; extra = 2;
+    } else if ((c & 0xF8) == 0xF0) {
+      cp = c & 0x07; extra = 3;
+    } else {
+      cps.push_back(0xFFFD); i++; continue;
+    }
+    if (i + (size_t)extra >= n) {
+      cps.push_back(0xFFFD); break;
+    }
+    bool ok = true;
+    for (int k = 1; k <= extra; k++) {
+      unsigned char cc = (unsigned char)s[i + k];
+      if ((cc & 0xC0) != 0x80) { ok = false; break; }
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    if (!ok) { cps.push_back(0xFFFD); i++; continue; }
+    i += extra + 1;
+    cps.push_back(cp);
+  }
+  return cps;
+}
+
+// Encode code points as UTF-16BE into out, never exceeding max_octets and only stopping on a
+// code-point boundary (a surrogate pair is never split). Returns the number of octets written.
+static int sms_utf16be_encode(const std::vector<uint32_t>& cps, uint8_t* out, int max_octets)
+{
+  int o = 0;
+  for (size_t k = 0; k < cps.size(); k++) {
+    uint32_t cp = cps[k];
+    if (cp <= 0xFFFF) {
+      if (o + 2 > max_octets) { break; }
+      out[o++] = (uint8_t)((cp >> 8) & 0xFF);
+      out[o++] = (uint8_t)(cp & 0xFF);
+    } else {
+      if (o + 4 > max_octets) { break; }
+      uint32_t v  = cp - 0x10000;
+      uint16_t hi = (uint16_t)(0xD800 + (v >> 10));
+      uint16_t lo = (uint16_t)(0xDC00 + (v & 0x3FF));
+      out[o++] = (uint8_t)(hi >> 8); out[o++] = (uint8_t)(hi & 0xFF);
+      out[o++] = (uint8_t)(lo >> 8); out[o++] = (uint8_t)(lo & 0xFF);
+    }
+  }
+  return o;
+}
+
+// Decode UTF-16BE octets back to a UTF-8 string (surrogate pairs handled).
+static std::string sms_utf16be_to_utf8(const uint8_t* d, int noct)
+{
+  std::string out;
+  for (int i = 0; i + 1 < noct; i += 2) {
+    uint32_t u  = ((uint32_t)d[i] << 8) | d[i + 1];
+    uint32_t cp = u;
+    if (u >= 0xD800 && u <= 0xDBFF && i + 3 < noct) {
+      uint32_t lo = ((uint32_t)d[i + 2] << 8) | d[i + 3];
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+        i += 2;
+      }
+    }
+    if (cp < 0x80) {
+      out.push_back((char)cp);
+    } else if (cp < 0x800) {
+      out.push_back((char)(0xC0 | (cp >> 6)));
+      out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+      out.push_back((char)(0xE0 | (cp >> 12)));
+      out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+      out.push_back((char)(0xF0 | (cp >> 18)));
+      out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+      out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+  }
+  return out;
+}
+
 uint32_t
 nas::build_sms_cpdata(const std::string& text,
                       const std::string& sender,
@@ -1584,7 +1690,10 @@ nas::build_sms_cpdata(const std::string& text,
     }
   }
   tpdu[t++] = 0x00;                      // TP-PID
-  tpdu[t++] = 0x00;                      // TP-DCS: GSM 7-bit default
+  // Auto-select coding: pure ASCII keeps the GSM-7 default alphabet (0x00); anything else (Arabic,
+  // other non-Latin scripts) is carried as UCS-2 (0x08). Existing Latin messages are unaffected.
+  const bool sms_ascii = sms_is_ascii(text);
+  tpdu[t++]            = sms_ascii ? 0x00 : 0x08; // TP-DCS
   {                                      // TP-SCTS: original submission time (store-and-forward) or now
     time_t    now = (scts != 0) ? (time_t)scts : time(NULL);
     struct tm lt;
@@ -1607,8 +1716,32 @@ nas::build_sms_cpdata(const std::string& text,
     }
     tpdu[t++] = tz;
   }
-  tpdu[t++] = (uint8_t)text.size();      // TP-UDL (septets)
-  t += nas_gsm7_pack(text, tpdu + t);    // TP-UD
+  // TP-UDL units DIFFER by coding: GSM-7 counts septets, UCS-2 counts octets (both bounded by the
+  // 140-octet TP-UD limit -> 160 GSM-7 chars or 70 UCS-2 chars). Concatenation (UDH) is out of scope:
+  // over-length messages are truncated on a character boundary with a warning, never emitted oversized.
+  srslog::basic_logger& sms_log = srslog::fetch_basic_logger("NAS");
+  if (sms_ascii) {
+    std::string body = text; // GSM-7 default alphabet (unchanged behaviour)
+    if (body.size() > 160) {
+      sms_log.warning("SMS: GSM-7 message %zu chars exceeds 160 -- truncated", body.size());
+      body.resize(160);
+    }
+    tpdu[t++] = (uint8_t)body.size();          // TP-UDL = septets
+    t += nas_gsm7_pack(body, tpdu + t);        // TP-UD (7-bit packed)
+  } else {
+    std::vector<uint32_t> cps  = sms_utf8_decode(text); // UCS-2 (UTF-16BE)
+    long                  need = 0;
+    for (size_t k = 0; k < cps.size(); k++) {
+      need += (cps[k] <= 0xFFFF) ? 2 : 4;
+    }
+    int oct = sms_utf16be_encode(cps, tpdu + t + 1, 140); // encode UD after the UDL byte, 140-octet cap
+    if (need > oct) {
+      sms_log.warning("SMS: UCS-2 message (%zu chars / %ld octets) exceeds 70-char/140-octet limit -- truncated to %d octets",
+                      cps.size(), need, oct);
+    }
+    tpdu[t] = (uint8_t)oct;                     // TP-UDL = octets
+    t += 1 + oct;                               // advance past UDL + UD
+  }
 
   // ---- RP-DATA (network -> MS) (TS 24.011) ----
   uint8_t rp[300];
@@ -1655,6 +1788,95 @@ bool nas::send_mt_sms(const std::string& text, const std::string& sender, const 
   bool ok = send_cp_message(cp, cp_len);
   // Advance the per-UE CP transaction identifier (0..6) and RP message reference so the
   // next message does not reuse a TI the UE still considers occupied (CP-cause 81).
+  m_sms_cp_ti = (m_sms_cp_ti + 1) % 7;
+  m_sms_rp_mr++;
+  return ok;
+}
+
+// Write a 7-octet TP-SCTS/TP-DT timestamp (TS 23.040 9.2.3.11) in swapped-BCD local time with the
+// real UTC offset in the TZ octet (same coding as build_sms_cpdata's inline TP-SCTS).
+static void sms_encode_timestamp(uint64_t epoch, uint8_t* out)
+{
+  time_t    now = (epoch != 0) ? (time_t)epoch : time(NULL);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  auto sb  = [](int v) -> uint8_t { return (uint8_t)(((v % 10) << 4) | ((v / 10) % 10)); };
+  out[0]   = sb(lt.tm_year % 100);
+  out[1]   = sb(lt.tm_mon + 1);
+  out[2]   = sb(lt.tm_mday);
+  out[3]   = sb(lt.tm_hour);
+  out[4]   = sb(lt.tm_min);
+  out[5]   = sb(lt.tm_sec);
+  long q   = lt.tm_gmtoff / 900;
+  long aq  = q < 0 ? -q : q;
+  uint8_t tz = sb((int)aq);
+  if (q < 0) {
+    tz |= 0x08;
+  }
+  out[6] = tz;
+}
+
+// Build a CP-DATA carrying an SMS-STATUS-REPORT (TS 23.040 9.2.2.3) inside RP-DATA (network -> MS).
+uint32_t
+nas::build_status_report_cpdata(uint8_t tp_mr, const std::string& ra, const std::string& smsc, uint8_t cp_ti,
+                                uint8_t rp_mr, uint64_t scts, uint64_t dt, uint8_t st, uint8_t* out)
+{
+  // ---- SMS-STATUS-REPORT TPDU ----
+  uint8_t tpdu[64];
+  int     t   = 0;
+  tpdu[t++]   = 0x02;                    // TP-MTI = 10 (STATUS-REPORT), TP-MMS/SRQ/UDHI = 0
+  tpdu[t++]   = tp_mr;                   // TP-MR: echo the sender's original SUBMIT reference
+  {                                      // TP-RA: the recipient's address (numeric)
+    tpdu[t++] = (uint8_t)ra.size();      // address-length in digits
+    tpdu[t++] = 0x81;                    // TON=unknown, NPI=ISDN
+    t += nas_bcd(ra, tpdu + t);
+  }
+  sms_encode_timestamp(scts, tpdu + t); t += 7; // TP-SCTS: original submission time
+  sms_encode_timestamp(dt,   tpdu + t); t += 7; // TP-DT: discharge (delivery) time
+  tpdu[t++] = st;                        // TP-ST: status (0x00 delivered, 0x40+ permanent error)
+
+  // ---- RP-DATA (network -> MS) wrapper (identical to the SMS-DELIVER path) ----
+  uint8_t rp[128];
+  int     r = 0;
+  rp[r++]   = 0x01;                      // RP-MTI = RP-DATA (n->ms)
+  rp[r++]   = rp_mr;                     // RP-Message Reference
+  {
+    uint8_t d[16];
+    int     dn = nas_bcd(smsc, d);
+    rp[r++]    = (uint8_t)(1 + dn);
+    rp[r++]    = 0x81;
+    memcpy(rp + r, d, dn);
+    r += dn;
+  }
+  rp[r++] = 0x00;                        // RP-DA length 0 (MS implicit)
+  rp[r++] = (uint8_t)t;                  // RP-User-Data length = TPDU length
+  memcpy(rp + r, tpdu, t);
+  r += t;
+
+  // ---- CP-DATA wrapper ----
+  int c    = 0;
+  out[c++] = (uint8_t)((cp_ti << 4) | 0x09); // TI flag=0, value=cp_ti + PD=SMS(1001)
+  out[c++] = 0x01;                       // CP-Message-Type = CP-DATA
+  out[c++] = (uint8_t)r;                 // CP-User-Data length = RP-DATA length
+  memcpy(out + c, rp, r);
+  c += r;
+  return (uint32_t)c;
+}
+
+// Send an SMS-STATUS-REPORT to the original sender. Mirrors send_mt_sms's TI/RP-MR discipline.
+bool nas::send_mt_status_report(uint8_t tp_mr, const std::string& ra, const std::string& smsc, uint64_t scts,
+                                uint64_t dt, uint8_t st)
+{
+  if (m_ecm_ctx.mme_ue_s1ap_id == 0) {
+    srsran::console("SMS report: IMSI %015" PRIu64 " has no active S1 connection\n", m_emm_ctx.imsi);
+    return false;
+  }
+  uint8_t  cp[512];
+  uint32_t cp_len = build_status_report_cpdata(tp_mr, ra, smsc, m_sms_cp_ti, m_sms_rp_mr, scts, dt, st, cp);
+  srsran::console("SMS DL>> STATUS-REPORT to IMSI %015" PRIu64 " (TI=%d, RP-MR=%d, TP-MR=%d, TP-ST=0x%02x)\n",
+                  m_emm_ctx.imsi, m_sms_cp_ti, m_sms_rp_mr, tp_mr, st);
+  m_logger.info(cp, cp_len, "SMS: STATUS-REPORT CP-DATA (plaintext SMS layers)");
+  bool ok     = send_cp_message(cp, cp_len);
   m_sms_cp_ti = (m_sms_cp_ti + 1) % 7;
   m_sms_rp_mr++;
   return ok;
@@ -1756,19 +1978,35 @@ bool nas::handle_mo_sms(const uint8_t* cp, uint32_t cp_len, uint8_t ti_value, ui
     ud_oct = 0;
   }
 
-  char text[400] = {0};
-  bool udhi      = (first & 0x40) != 0;
-  bool gsm7      = ((tp_dcs & 0x0C) == 0x00);
-  if (gsm7 && !udhi) {
-    nas_gsm7_unpack(tp_ud, tp_udl, ud_oct, text);
+  // Decode TP-UD per TP-DCS: bits 3-2 = 00 -> GSM-7 default alphabet, 10 -> UCS-2. TP-UDL counts
+  // septets for GSM-7 but octets for UCS-2. Messages carrying a UDH (concatenation) are not decoded.
+  std::string text;
+  const char* sms_enc = "GSM-7";
+  bool        udhi    = (first & 0x40) != 0;
+  int         dcs_cls = tp_dcs & 0x0C;
+  if (udhi) {
+    sms_enc = "UDH (unsupported)";
+    text    = "<undecoded: UDH/concatenated>";
+  } else if (dcs_cls == 0x08) {
+    int noct = (tp_udl <= ud_oct) ? tp_udl : ud_oct; // TP-UDL = octet count for UCS-2
+    text     = sms_utf16be_to_utf8(tp_ud, noct);
+    sms_enc  = "UCS-2";
+  } else if (dcs_cls == 0x00) {
+    char tmp[400] = {0};
+    nas_gsm7_unpack(tp_ud, tp_udl, ud_oct, tmp);
+    text = tmp;
   } else {
-    snprintf(text, sizeof(text), "<undecoded: DCS 0x%02x, UDHI %d, %d octets>", tp_dcs, udhi, ud_oct);
+    sms_enc = "8-bit/other";
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "<undecoded: DCS 0x%02x, %d octets>", tp_dcs, ud_oct);
+    text = tmp;
   }
 
   m_logger.info("SMS UL<< MO-SUBMIT from IMSI %015" PRIu64 " to \"%s\" (toa 0x%02x) | "
-                "TP-PID 0x%02x TP-DCS 0x%02x TP-UDL %d TP-MR %d first 0x%02x | ul_nas_count=%d",
-                m_emm_ctx.imsi, da_num, da_toa, tp_pid, tp_dcs, tp_udl, tp_mr, first, m_sec_ctx.ul_nas_count);
-  srsran::console("SMS UL<< MO-SUBMIT from IMSI %015" PRIu64 " to \"%s\": \"%s\"\n", m_emm_ctx.imsi, da_num, text);
+                "TP-PID 0x%02x TP-DCS 0x%02x [%s] TP-UDL %d TP-MR %d first 0x%02x | ul_nas_count=%d",
+                m_emm_ctx.imsi, da_num, da_toa, tp_pid, tp_dcs, sms_enc, tp_udl, tp_mr, first, m_sec_ctx.ul_nas_count);
+  srsran::console("SMS UL<< MO-SUBMIT from IMSI %015" PRIu64 " to \"%s\" [%s]: \"%s\"\n",
+                  m_emm_ctx.imsi, da_num, sms_enc, text.c_str());
 
   // ---- RP-ACK (n->ms) inside a CP-DATA, echoing the UE's RP-MR, so the phone shows "sent" ----
   uint8_t ack[5];
@@ -1781,9 +2019,14 @@ bool nas::handle_mo_sms(const uint8_t* cp, uint32_t cp_len, uint8_t ti_value, ui
   srsran::console("SMS DL>> RP-ACK (TI=%d flag=%d, RP-MR=%d) -- MO delivery acknowledged\n", ti_value, resp_flag, rp_mr);
   send_cp_message(ack, sizeof(ack));
 
-  // ---- Phase 5: SMSC forwards the accepted MO message toward its destination ----
+  // ---- SMS-STATUS-REPORT: did the sender request a delivery report? (TP-SRR = bit 5 of octet 1) ----
+  bool srr = (first & 0x20) != 0;
+  m_logger.info("SMS SRR: TP-SRR=%d (TP-MR=%d) from IMSI %015" PRIu64, srr ? 1 : 0, tp_mr, m_emm_ctx.imsi);
+  srsran::console("SMS SRR: delivery report %s (TP-MR=%d)\n", srr ? "REQUESTED" : "not requested", tp_mr);
+
+  // ---- SMSC forwards the accepted MO message toward its destination ----
   // TP-SCTS for the eventual SMS-DELIVER is stamped now, at SMSC receipt.
-  route_mo_sms(m_emm_ctx.imsi, std::string(da_num), std::string(text), (uint64_t)time(NULL));
+  route_mo_sms(m_emm_ctx.imsi, std::string(da_num), text, (uint64_t)time(NULL), srr, tp_mr);
   return true;
 }
 
@@ -1827,7 +2070,7 @@ bool nas::send_cp_message(const uint8_t* cp, uint32_t cp_len)
 std::map<std::string, uint64_t>                nas::m_msisdn_to_imsi;
 std::map<uint64_t, std::string>                nas::m_imsi_to_msisdn;
 std::map<uint64_t, std::vector<queued_sms_t> > nas::m_sms_queue;
-std::deque<outbox_sms_t>                       nas::m_sms_outbox;
+std::deque<queued_sms_t>                       nas::m_sms_outbox;
 std::map<uint64_t, int>                        nas::m_sms_attach_budget;
 std::mutex                                     nas::m_sms_mutex;
 std::condition_variable                        nas::m_sms_work_cv;
@@ -1857,7 +2100,7 @@ static std::string sms_trim(std::string s)
 }
 
 // Resolve an SMS file path: environment override if set and non-empty, else the built-in default.
-//   SRSEPC_SMS_ROUTING  MSISDN->IMSI map        (default: sms_routing.csv, relative to CWD)
+//   SRSEPC_SMS_ROUTING  MSISDN->IMSI map        (see sms_routing_candidates for the search order)
 //   SRSEPC_SMS_FIFO     network-originated FIFO (default: /tmp/srsepc_sms)
 //   SRSEPC_SMS_QUEUE    store-and-forward file  (default: /tmp/srsepc_sms_queue)
 static const char* sms_env_path(const char* var, const char* def)
@@ -1866,12 +2109,48 @@ static const char* sms_env_path(const char* var, const char* def)
   return (v != nullptr && v[0] != '\0') ? v : def;
 }
 
+// Ordered locations to look for the routing table. SRSEPC_SMS_ROUTING is authoritative; otherwise
+// try the working directory, then the standard config dir. The SUDO_USER branch matters because
+// under `sudo` HOME is /root, not the operator's home, so $HOME alone would miss the file.
+static std::vector<std::string> sms_routing_candidates()
+{
+  std::vector<std::string> c;
+  const char*              env = getenv("SRSEPC_SMS_ROUTING");
+  if (env != nullptr && env[0] != '\0') {
+    c.push_back(env); // explicit override: do not fall back
+    return c;
+  }
+  c.push_back("sms_routing.csv"); // 1) current working directory
+  const char* home = getenv("HOME");
+  if (home != nullptr && home[0] != '\0') {
+    c.push_back(std::string(home) + "/.config/srsran/sms_routing.csv"); // 2) $HOME config dir
+  }
+  const char* sudo_user = getenv("SUDO_USER"); // 3) invoking user's real home, even under sudo
+  if (sudo_user != nullptr && sudo_user[0] != '\0') {
+    struct passwd* pw = getpwnam(sudo_user);
+    if (pw != nullptr && pw->pw_dir != nullptr && pw->pw_dir[0] != '\0') {
+      c.push_back(std::string(pw->pw_dir) + "/.config/srsran/sms_routing.csv");
+    }
+  }
+  return c;
+}
+
 void nas::load_sms_routing()
 {
-  srslog::basic_logger& logger = srslog::fetch_basic_logger("NAS");
-  const char*           path   = sms_env_path("SRSEPC_SMS_ROUTING", "sms_routing.csv");
-  std::ifstream         f(path);
-  int                   n = 0;
+  srslog::basic_logger&    logger     = srslog::fetch_basic_logger("NAS");
+  std::vector<std::string> candidates = sms_routing_candidates();
+  std::ifstream            f;
+  std::string              used;
+  for (size_t k = 0; k < candidates.size(); k++) {
+    f.open(candidates[k].c_str());
+    if (f.is_open()) {
+      used = candidates[k];
+      break;
+    }
+    f.clear();
+  }
+
+  int n = 0;
   if (f.is_open()) {
     std::string line;
     while (std::getline(f, line)) {
@@ -1892,8 +2171,18 @@ void nas::load_sms_routing()
       n++;
     }
   }
-  logger.info("SMS routing: loaded %d MSISDN->IMSI mapping(s) from %s", n, path);
-  srsran::console("SMS routing: loaded %d MSISDN->IMSI mapping(s)\n", n);
+
+  if (used.empty()) {
+    std::string tried;
+    for (size_t k = 0; k < candidates.size(); k++) {
+      tried += (k ? ", " : "") + candidates[k];
+    }
+    logger.warning("SMS routing: no routing table found (tried: %s) -- set SRSEPC_SMS_ROUTING or place "
+                   "sms_routing.csv in the CWD or ~/.config/srsran", tried.c_str());
+    used = candidates.empty() ? std::string("sms_routing.csv") : candidates[0];
+  }
+  logger.info("SMS routing: loaded %d MSISDN->IMSI mapping(s) from %s", n, used.c_str());
+  srsran::console("SMS routing: loaded %d MSISDN->IMSI mapping(s) from %s\n", n, used.c_str());
 }
 
 void nas::load_sms_queue()
@@ -1904,23 +2193,54 @@ void nas::load_sms_queue()
   int                   n = 0;
   if (f.is_open()) {
     std::string line;
-    while (std::getline(f, line)) { // format: dest_imsi \t sender_msisdn \t scts_epoch \t text
+    while (std::getline(f, line)) {
       if (line.empty()) {
         continue;
       }
-      size_t p1 = line.find('\t');
-      size_t p2 = (p1 == std::string::npos) ? p1 : line.find('\t', p1 + 1);
-      size_t p3 = (p2 == std::string::npos) ? p2 : line.find('\t', p2 + 1);
-      if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos) {
-        continue;
+      int ntabs = 0;
+      for (size_t i = 0; i < line.size(); i++) {
+        if (line[i] == '\t') {
+          ntabs++;
+        }
       }
-      uint64_t     dest = strtoull(line.substr(0, p1).c_str(), nullptr, 10);
-      queued_sms_t q;
-      q.sender_msisdn = line.substr(p1 + 1, p2 - p1 - 1);
-      q.scts          = strtoull(line.substr(p2 + 1, p3 - p2 - 1).c_str(), nullptr, 10);
-      q.text          = line.substr(p3 + 1);
-      m_sms_queue[dest].push_back(q);
-      n++;
+      if (ntabs >= 9) {
+        // New format: dest_imsi \t kind \t addr \t scts \t srr \t rep_imsi \t rep_mr \t dt \t st \t text
+        size_t p[9];
+        size_t s = 0;
+        for (int k = 0; k < 9; k++) {
+          p[k] = line.find('\t', s);
+          s    = p[k] + 1;
+        }
+        auto fld = [&](int k) -> std::string {
+          size_t a = (k == 0) ? 0 : p[k - 1] + 1;
+          return line.substr(a, p[k] - a);
+        };
+        uint64_t     dest = strtoull(fld(0).c_str(), nullptr, 10);
+        queued_sms_t q;
+        q.kind          = (uint8_t)strtoul(fld(1).c_str(), nullptr, 10);
+        q.sender_msisdn = fld(2);
+        q.scts          = strtoull(fld(3).c_str(), nullptr, 10);
+        q.srr           = strtoul(fld(4).c_str(), nullptr, 10) != 0;
+        q.rep_imsi      = strtoull(fld(5).c_str(), nullptr, 10);
+        q.rep_mr        = (uint8_t)strtoul(fld(6).c_str(), nullptr, 10);
+        q.dt            = strtoull(fld(7).c_str(), nullptr, 10);
+        q.st            = (uint8_t)strtoul(fld(8).c_str(), nullptr, 10);
+        q.text          = line.substr(p[8] + 1);
+        q.imsi          = dest;
+        m_sms_queue[dest].push_back(q);
+        n++;
+      } else if (ntabs == 3) {
+        // Legacy format (pre-status-report): dest_imsi \t sender \t scts \t text
+        size_t p1 = line.find('\t'), p2 = line.find('\t', p1 + 1), p3 = line.find('\t', p2 + 1);
+        uint64_t     dest = strtoull(line.substr(0, p1).c_str(), nullptr, 10);
+        queued_sms_t q;
+        q.sender_msisdn = line.substr(p1 + 1, p2 - p1 - 1);
+        q.scts          = strtoull(line.substr(p2 + 1, p3 - p2 - 1).c_str(), nullptr, 10);
+        q.text          = line.substr(p3 + 1);
+        q.imsi          = dest;
+        m_sms_queue[dest].push_back(q);
+        n++;
+      }
     }
   }
   logger.info("SMS queue: loaded %d persisted message(s) from %s", n, path);
@@ -1940,8 +2260,13 @@ void nas::persist_sms_queue()
   for (std::map<uint64_t, std::vector<queued_sms_t> >::iterator it = m_sms_queue.begin(); it != m_sms_queue.end();
        ++it) {
     for (size_t i = 0; i < it->second.size(); i++) {
-      std::string rec = std::to_string(it->first) + '\t' + it->second[i].sender_msisdn + '\t' +
-                        std::to_string(it->second[i].scts) + '\t' + it->second[i].text + '\n';
+      const queued_sms_t& m = it->second[i];
+      // Format: dest_imsi \t kind \t addr \t scts \t srr \t rep_imsi \t rep_mr \t dt \t st \t text
+      std::string rec = std::to_string(it->first) + '\t' + std::to_string((unsigned)m.kind) + '\t' +
+                        m.sender_msisdn + '\t' + std::to_string(m.scts) + '\t' +
+                        std::to_string(m.srr ? 1 : 0) + '\t' + std::to_string(m.rep_imsi) + '\t' +
+                        std::to_string((unsigned)m.rep_mr) + '\t' + std::to_string(m.dt) + '\t' +
+                        std::to_string((unsigned)m.st) + '\t' + m.text + '\n';
       if (written + (long)rec.size() > SMS_MAX_QUEUE_FILE) {
         capped = true;
         break;
@@ -1959,62 +2284,100 @@ void nas::persist_sms_queue()
   }
 }
 
-// Enqueue a message for a destination IMSI, then wake the delivery worker.
+// Enqueue a fully-built job for a destination IMSI, then wake the delivery worker.
 //  - ATTACHED  -> transient outbox (deliver now). The persistent queue/file is NOT touched.
 //  - OFFLINE   -> persistent store-and-forward queue (bounded per IMSI), persisted to disk.
-// The worker is the single point that transmits, so nothing is ever sent back-to-back.
-void nas::deliver_or_queue(uint64_t dest_imsi, const std::string& sender_msisdn, const std::string& text,
-                           uint64_t scts)
+// The worker is the single point that transmits, so nothing is ever sent back-to-back. Handles both
+// SMS-DELIVER (kind 0) and SMS-STATUS-REPORT (kind 1) jobs identically.
+void nas::sms_enqueue(uint64_t dest_imsi, const queued_sms_t& job)
 {
-  srslog::basic_logger& logger = srslog::fetch_basic_logger("NAS");
-  nas*                  dest   = s1ap::get_instance()->find_nas_ctx_from_imsi(dest_imsi);
-  bool                  attached = (dest != nullptr && dest->m_ecm_ctx.mme_ue_s1ap_id != 0);
+  srslog::basic_logger& logger   = srslog::fetch_basic_logger("NAS");
+  nas*                  dest      = s1ap::get_instance()->find_nas_ctx_from_imsi(dest_imsi);
+  bool                  attached  = (dest != nullptr && dest->m_ecm_ctx.mme_ue_s1ap_id != 0);
+  const char*           kind_str  = (job.kind == 1) ? "STATUS-REPORT" : "SMS";
 
   std::lock_guard<std::mutex> lock(m_sms_mutex);
   if (attached) {
-    // Immediate delivery: transient outbox only. Bounded so a misbehaving producer can't run away.
     if (m_sms_outbox.size() >= SMS_MAX_OUTBOX) {
       logger.warning("SMS route: outbox full (%zu) -- rejecting deliver-now for IMSI %015" PRIu64,
                      m_sms_outbox.size(), dest_imsi);
       srsran::console("SMS route: outbox full -- REJECTED deliver-now for IMSI %015" PRIu64 "\n", dest_imsi);
       return;
     }
-    outbox_sms_t ob;
-    ob.imsi          = dest_imsi;
-    ob.sender_msisdn = sender_msisdn;
-    ob.text          = text;
-    ob.scts          = scts;
+    queued_sms_t ob = job;
+    ob.imsi         = dest_imsi;
+    ob.attempts     = 0;
     m_sms_outbox.push_back(ob);
-    srsran::console("SMS route: destination IMSI %015" PRIu64 " ATTACHED -> delivering now (outbox %zu)\n",
-                    dest_imsi, m_sms_outbox.size());
-    logger.info("SMS route: destination attached, queued in outbox (%zu in flight)", m_sms_outbox.size());
+    srsran::console("SMS route: %s for IMSI %015" PRIu64 " ATTACHED -> delivering now (outbox %zu)\n",
+                    kind_str, dest_imsi, m_sms_outbox.size());
+    logger.info("SMS route: %s destination attached, queued in outbox (%zu in flight)", kind_str,
+                m_sms_outbox.size());
   } else {
-    // Store-and-forward: bounded per-IMSI so the persistent queue can't grow without limit.
     std::vector<queued_sms_t>& q = m_sms_queue[dest_imsi];
     if (q.size() >= SMS_MAX_QUEUE_PER_IMSI) {
-      logger.warning("SMS route: queue for IMSI %015" PRIu64 " at cap (%zu) -- rejecting",
-                     dest_imsi, q.size());
+      logger.warning("SMS route: queue for IMSI %015" PRIu64 " at cap (%zu) -- rejecting", dest_imsi, q.size());
       srsran::console("SMS route: queue for IMSI %015" PRIu64 " at cap (%zu) -- REJECTED\n", dest_imsi, q.size());
       if (q.empty()) {
         m_sms_queue.erase(dest_imsi);
       }
       return;
     }
-    queued_sms_t item;
-    item.sender_msisdn = sender_msisdn;
-    item.text          = text;
-    item.scts          = scts;
+    queued_sms_t item = job;
+    item.imsi         = dest_imsi;
+    item.attempts     = 0;
     q.push_back(item);
     persist_sms_queue();
-    srsran::console("SMS route: destination IMSI %015" PRIu64 " NOT attached -> QUEUED (%zu pending)\n",
-                    dest_imsi, q.size());
-    logger.info("SMS route: destination not attached, queued & persisted (%zu pending)", q.size());
+    srsran::console("SMS route: %s for IMSI %015" PRIu64 " NOT attached -> QUEUED (%zu pending)\n",
+                    kind_str, dest_imsi, q.size());
+    logger.info("SMS route: %s destination not attached, queued & persisted (%zu pending)", kind_str, q.size());
   }
   m_sms_work_cv.notify_one();
 }
 
+// Convenience wrapper: enqueue an SMS-DELIVER, optionally carrying a status-report request (TP-SRR).
+void nas::deliver_or_queue(uint64_t dest_imsi, const std::string& sender_msisdn, const std::string& text,
+                           uint64_t scts, bool srr, uint64_t rep_imsi, uint8_t rep_mr)
+{
+  queued_sms_t job;
+  job.kind          = 0;
+  job.sender_msisdn = sender_msisdn;
+  job.text          = text;
+  job.scts          = scts;
+  job.srr           = srr;
+  job.rep_imsi      = rep_imsi;
+  job.rep_mr        = rep_mr;
+  sms_enqueue(dest_imsi, job);
+}
+
+// Build a STATUS-REPORT for a delivered/failed DELIVER and enqueue it back to the original sender.
+// Must be called WITHOUT holding m_sms_mutex (sms_enqueue re-locks). st: 0x00 delivered, 0x40+ error.
+void nas::sms_emit_report(const queued_sms_t& delivered, uint64_t recipient_imsi, uint8_t st)
+{
+  srslog::basic_logger& logger = srslog::fetch_basic_logger("NAS");
+  // TP-RA = the recipient's MSISDN (the address the original message was addressed to). m_imsi_to_msisdn
+  // is populated once at startup and never mutated, so this read needs no lock.
+  std::map<uint64_t, std::string>::iterator rit = m_imsi_to_msisdn.find(recipient_imsi);
+  std::string ra = (rit != m_imsi_to_msisdn.end()) ? rit->second : std::to_string(recipient_imsi);
+
+  queued_sms_t rep;
+  rep.kind          = 1;                    // STATUS-REPORT
+  rep.sender_msisdn = ra;                   // TP-RA (recipient address)
+  rep.scts          = delivered.scts;       // original submission time
+  rep.rep_mr        = delivered.rep_mr;     // TP-MR to echo (matches the sender's outbox entry)
+  rep.dt            = (uint64_t)time(NULL);  // discharge (delivery) time = now
+  rep.st            = st;
+
+  srsran::console("SMS report: %s -> STATUS-REPORT to sender IMSI %015" PRIu64
+                  " (TP-MR=%d, TP-ST=0x%02x, recipient %s)\n",
+                  (st == 0x00) ? "DELIVERED" : "FAILED", delivered.rep_imsi, rep.rep_mr, st, ra.c_str());
+  logger.info("SMS report: STATUS-REPORT queued to IMSI %015" PRIu64 " TP-MR=%d TP-ST=0x%02x",
+              delivered.rep_imsi, rep.rep_mr, st);
+  sms_enqueue(delivered.rep_imsi, rep);
+}
+
 // Resolve TP-DA -> destination IMSI, then deliver-or-queue via the worker.
-void nas::route_mo_sms(uint64_t from_imsi, const std::string& to_msisdn, const std::string& text, uint64_t scts)
+void nas::route_mo_sms(uint64_t from_imsi, const std::string& to_msisdn, const std::string& text, uint64_t scts,
+                       bool srr, uint8_t orig_mr)
 {
   srslog::basic_logger& logger = srslog::fetch_basic_logger("NAS");
   std::string           from_msisdn = "unknown";
@@ -2032,12 +2395,21 @@ void nas::route_mo_sms(uint64_t from_imsi, const std::string& to_msisdn, const s
     return;
   }
   uint64_t dest_imsi = it->second;
-  logger.info("SMS route: from IMSI %015" PRIu64 " (MSISDN %s) -> \"%s\" resolved to IMSI %015" PRIu64,
-              from_imsi, from_msisdn.c_str(), to_msisdn.c_str(), dest_imsi);
-  srsran::console("SMS route: from MSISDN %s -> \"%s\" resolved to IMSI %015" PRIu64 "\n",
-                  from_msisdn.c_str(), to_msisdn.c_str(), dest_imsi);
+  logger.info("SMS route: from IMSI %015" PRIu64 " (MSISDN %s) -> \"%s\" resolved to IMSI %015" PRIu64 " (SRR=%d)",
+              from_imsi, from_msisdn.c_str(), to_msisdn.c_str(), dest_imsi, srr ? 1 : 0);
+  srsran::console("SMS route: from MSISDN %s -> \"%s\" resolved to IMSI %015" PRIu64 "%s\n",
+                  from_msisdn.c_str(), to_msisdn.c_str(), dest_imsi,
+                  srr ? " (delivery report requested)" : "");
 
-  deliver_or_queue(dest_imsi, from_msisdn, text, scts);
+  // If a status report was requested, carry the requester (from_imsi) + their TP-MR with the message
+  // so the report can be generated and sent back once the recipient's RP-ACK confirms delivery.
+  if (srr) {
+    srsran::console("SMS report: pending report recorded for IMSI %015" PRIu64 " (TP-MR=%d) on delivery to %015" PRIu64 "\n",
+                    from_imsi, orig_mr, dest_imsi);
+    logger.info("SMS report: pending report recorded (requester IMSI %015" PRIu64 ", TP-MR %d, dest %015" PRIu64 ")",
+                from_imsi, orig_mr, dest_imsi);
+  }
+  deliver_or_queue(dest_imsi, from_msisdn, text, scts, srr, from_imsi, orig_mr);
 }
 
 // Called at the end of attach (S1AP RX thread): grant this subscriber a bounded delivery budget
@@ -2085,10 +2457,9 @@ void nas::notify_sms_ack(uint64_t imsi, uint8_t rp_mr, bool success)
   m_sms_ack_cv.notify_one();
 }
 
-// Send one message to an attached UE and block for its RP-ACK (bounded by SMS_ACK_TIMEOUT_S).
-// Returns: 1 = acked, 0 = timeout, 2 = RP/CP-ERROR, -1 = send failed. Touches no queue.
-int nas::sms_deliver_one(nas* dest, uint64_t imsi, const std::string& sender, const std::string& text,
-                         uint64_t scts)
+// Send one job (SMS-DELIVER or STATUS-REPORT) to an attached UE and block for its RP-ACK (bounded by
+// SMS_ACK_TIMEOUT_S). Returns: 1 = acked, 0 = timeout, 2 = RP/CP-ERROR, -1 = send failed. Touches no queue.
+int nas::sms_deliver_one(nas* dest, uint64_t imsi, const queued_sms_t& job)
 {
   srslog::basic_logger& logger = srslog::fetch_basic_logger("NAS");
   uint8_t               used_ti;
@@ -2101,11 +2472,19 @@ int nas::sms_deliver_one(nas* dest, uint64_t imsi, const std::string& sender, co
     m_sms_ack_mr    = used_mr;
     m_sms_ack_state = 0;
   }
-  srsran::console("SMS deliver: -> IMSI %015" PRIu64 " (TI=%d RP-MR=%d) from %s: \"%s\"\n",
-                  imsi, used_ti, used_mr, sender.c_str(), text.c_str());
-  logger.info("SMS deliver: -> IMSI %015" PRIu64 " (TI=%d RP-MR=%d) sending", imsi, used_ti, used_mr);
 
-  bool sent = dest->send_mt_sms(text, sender, "1234", scts);
+  bool sent;
+  if (job.kind == 1) {
+    srsran::console("SMS deliver: -> IMSI %015" PRIu64 " (TI=%d RP-MR=%d) STATUS-REPORT TP-MR=%d ST=0x%02x\n",
+                    imsi, used_ti, used_mr, job.rep_mr, job.st);
+    logger.info("SMS deliver: -> IMSI %015" PRIu64 " (TI=%d RP-MR=%d) sending STATUS-REPORT", imsi, used_ti, used_mr);
+    sent = dest->send_mt_status_report(job.rep_mr, job.sender_msisdn, "1234", job.scts, job.dt, job.st);
+  } else {
+    srsran::console("SMS deliver: -> IMSI %015" PRIu64 " (TI=%d RP-MR=%d) from %s: \"%s\"\n",
+                    imsi, used_ti, used_mr, job.sender_msisdn.c_str(), job.text.c_str());
+    logger.info("SMS deliver: -> IMSI %015" PRIu64 " (TI=%d RP-MR=%d) sending", imsi, used_ti, used_mr);
+    sent = dest->send_mt_sms(job.text, job.sender_msisdn, "1234", job.scts);
+  }
 
   int result;
   {
@@ -2137,7 +2516,7 @@ void nas::sms_delivery_worker()
 
   while (true) {
     // ---- 1) Immediate deliver-now outbox has priority ----
-    outbox_sms_t ob;
+    queued_sms_t ob;
     bool         have_ob = false;
     {
       std::lock_guard<std::mutex> lock(m_sms_mutex);
@@ -2150,9 +2529,12 @@ void nas::sms_delivery_worker()
     if (have_ob) {
       nas* dest = s1ap::get_instance()->find_nas_ctx_from_imsi(ob.imsi);
       int  r    = (dest != nullptr && dest->m_ecm_ctx.mme_ue_s1ap_id != 0)
-                      ? sms_deliver_one(dest, ob.imsi, ob.sender_msisdn, ob.text, ob.scts)
+                      ? sms_deliver_one(dest, ob.imsi, ob)
                       : -1;
-      if (r != 1) {
+      bool report_success = false, report_failure = false;
+      if (r == 1) {
+        report_success = (ob.kind == 0 && ob.srr); // recipient's RP-ACK confirms delivery
+      } else {
         ob.attempts++;
         if (ob.attempts < SMS_MAX_ATTEMPTS) {
           std::lock_guard<std::mutex> lock(m_sms_mutex);
@@ -2162,7 +2544,13 @@ void nas::sms_delivery_worker()
                          ob.imsi, ob.attempts);
           srsran::console("SMS deliver-now: IMSI %015" PRIu64 " undelivered after %d tries -- DROPPED\n",
                           ob.imsi, ob.attempts);
+          report_failure = (ob.kind == 0 && ob.srr);
         }
+      }
+      if (report_success) {
+        sms_emit_report(ob, ob.imsi, 0x00); // TP-ST 0x00 = delivered
+      } else if (report_failure) {
+        sms_emit_report(ob, ob.imsi, 0x40); // TP-ST 0x40 = permanent error
       }
       // Rate limit; on failure back off a little longer so a stale outbox item can't spin.
       std::unique_lock<std::mutex> lock(m_sms_mutex);
@@ -2222,24 +2610,30 @@ void nas::sms_delivery_worker()
       continue;
     }
 
-    int r = sms_deliver_one(dest, target, msg.sender_msisdn, msg.text, msg.scts);
+    int r = sms_deliver_one(dest, target, msg);
 
+    bool         report_success = false, report_failure = false;
+    queued_sms_t delivered_copy;
     {
       std::lock_guard<std::mutex> lock(m_sms_mutex);
       std::map<uint64_t, std::vector<queued_sms_t> >::iterator it = m_sms_queue.find(target);
       if (it != m_sms_queue.end() && !it->second.empty()) {
         if (r == 1) {
+          delivered_copy = it->second.front();
           it->second.erase(it->second.begin()); // remove only after ACK
           logger.info("SMS deliver: IMSI %015" PRIu64 " delivered & removed (%zu remain)", target,
                       it->second.size());
+          report_success = (delivered_copy.kind == 0 && delivered_copy.srr);
         } else {
           it->second.front().attempts++; // retry counter lives on the message
           if (it->second.front().attempts >= SMS_MAX_ATTEMPTS) {
+            delivered_copy = it->second.front();
             logger.warning("SMS deliver: IMSI %015" PRIu64 " message DROPPED after %d attempts", target,
                            it->second.front().attempts);
             srsran::console("SMS deliver: IMSI %015" PRIu64 " message DROPPED after %d attempts\n", target,
                             it->second.front().attempts);
             it->second.erase(it->second.begin());
+            report_failure = (delivered_copy.kind == 0 && delivered_copy.srr);
           }
         }
         if (it->second.empty()) {
@@ -2248,6 +2642,13 @@ void nas::sms_delivery_worker()
         }
         persist_sms_queue();
       }
+    }
+
+    // Emit the delivery report outside the queue lock (sms_emit_report re-locks via sms_enqueue).
+    if (report_success) {
+      sms_emit_report(delivered_copy, target, 0x00); // TP-ST 0x00 = delivered
+    } else if (report_failure) {
+      sms_emit_report(delivered_copy, target, 0x40); // TP-ST 0x40 = permanent error
     }
 
     // Rate limit between deliveries; extra backoff after a failure.

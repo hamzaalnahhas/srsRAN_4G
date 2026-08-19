@@ -8,6 +8,8 @@ Adds SMS to **srsEPC**, which upstream srsRAN 4G does not implement. Built on re
 - **Mobile-originated** SMS — phone → network
 - **MSISDN routing** — one subscriber texts another subscriber's number
 - **Persistent store-and-forward** — messages for an offline subscriber are queued and delivered when they next attach
+- **Automatic GSM-7 / UCS-2 encoding** — Latin text uses GSM 7-bit; Arabic and other non-Latin scripts are carried as UCS-2 (UTF-16BE), selected automatically per message
+- **Delivery reports (SMS-STATUS-REPORT)** — when the sender requests one, they get a confirmation once the message actually reaches the recipient's handset (or a permanent-failure report if it's dropped)
 
 ## How it works (briefly)
 
@@ -26,7 +28,7 @@ Runtime paths are configurable via environment variables (defaults in parenthese
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SRSEPC_SMS_ROUTING` | `sms_routing.csv` (relative to srsEPC's working dir) | MSISDN → IMSI map |
+| `SRSEPC_SMS_ROUTING` | searched: CWD, then `~/.config/srsran/` (see below) | MSISDN → IMSI map |
 | `SRSEPC_SMS_FIFO` | `/tmp/srsepc_sms` | network-originated trigger |
 | `SRSEPC_SMS_QUEUE` | `/tmp/srsepc_sms_queue` | store-and-forward persistence |
 
@@ -49,7 +51,7 @@ Maps a dialable MSISDN to an IMSI, one mapping per line:
 1000000002,001010123456790
 ```
 
-Put it in the directory you run srsEPC from, or point `SRSEPC_SMS_ROUTING` at it. When a phone sends an SMS to `1000000002`, srsEPC resolves it to that IMSI and delivers (or queues) it, using the sender's MSISDN as the originating address.
+If `SRSEPC_SMS_ROUTING` is set, that path is used exclusively. Otherwise srsEPC searches, in order: `sms_routing.csv` in the working directory, then `~/.config/srsran/sms_routing.csv` — resolved to the **invoking user's** home even under `sudo` (via `SUDO_USER`, since `sudo` sets `HOME` to `/root`). The startup log shows which file was loaded and how many mappings it found. When a phone sends an SMS to `1000000002`, srsEPC resolves it to that IMSI and delivers (or queues) it, using the sender's MSISDN as the originating address.
 
 ### Store-and-forward
 
@@ -64,6 +66,14 @@ Transactions are direction-labelled so you can follow them:
 - `SMS route:` — MSISDN resolution and deliver-now/queue decisions
 - `SMS deliver:` — per-message send with its TI / RP-MR and ack status
 
+### Delivery reports (SMS-STATUS-REPORT)
+
+If the sending handset sets **TP-SRR** on its SMS-SUBMIT, srsEPC records a pending report (original sender's IMSI + the sender's TP-MR + recipient + timestamp) and carries it *with* the message through the queue and its persistence. When the recipient's **RP-ACK** confirms delivery, srsEPC builds an SMS-STATUS-REPORT (TS 23.040 §9.2.2.3) and sends it back to the original sender as a normal MT transaction — echoing the sender's **TP-MR** so the handset matches it to the right outbox entry. Fields: TP-MTI=2, TP-MR (echoed), TP-RA (recipient), TP-SCTS (original submit), TP-DT (delivery time), TP-ST (`0x00` delivered; `0x40` permanent error when a message is dropped after the retry limit). If the sender is offline when the report is ready, the report is itself queued and delivered on their next attach.
+
+Enable delivery reports on the handset (off by default in most UIs): **Google Messages** → Settings → Advanced → *Get SMS delivery reports*; **Samsung Messages** → Settings → More/Text-message settings → *Delivery reports*.
+
+The log stages, in order: `SMS SRR: delivery report REQUESTED` → `SMS report: pending report recorded` → `SMS UL<< RP-ACK` (recipient delivery acked) → `SMS report: DELIVERED -> STATUS-REPORT to sender IMSI …` → `SMS DL>> STATUS-REPORT to IMSI …`.
+
 ## Two gotchas worth knowing
 
 These cost real debugging time:
@@ -76,7 +86,7 @@ These cost real debugging time:
 
 - **Not formally advertised.** srsEPC never sends the **EPS Network Feature Support** IE, so SMS-over-NAS is not announced to the UE. It works on a handset performing a **combined EPS/IMSI attach**, but stricter basebands that require the advertisement may not use it.
 - **Tested narrowly.** srsRAN **23.04** only, with a **single handset (Huawei Nova 3i)**. Treat other stacks and other srsRAN versions as untested.
-- Single SMSC/short-code identity; no concatenated (multipart) SMS; MT text is GSM 7-bit only (a non-GSM7 mobile-originated message decodes to a placeholder rather than the text).
+- Single SMSC/short-code identity. **No concatenation (UDH)** — one PDU per message, so length is capped at **160 chars (GSM-7)** or **70 chars (UCS-2)**; longer text is truncated with a warning rather than split. Encoding is auto-selected (GSM-7 for pure ASCII, UCS-2 otherwise); the sender name in the TP-OA stays GSM-7 (Latin).
 
 ## Also included in this branch
 

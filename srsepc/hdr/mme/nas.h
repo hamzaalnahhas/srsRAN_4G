@@ -158,22 +158,23 @@ typedef struct {
   mme_interface_nas*  mme;
 } nas_if_t;
 
-// A store-and-forward SMS awaiting delivery to an offline subscriber (persisted).
+// A queued / in-flight SMS job. Two kinds share this record: an SMS-DELIVER to a recipient, or an
+// SMS-STATUS-REPORT back to an original sender. Used for both the persistent store-and-forward queue
+// (keyed by destination IMSI) and the transient deliver-now outbox.
 struct queued_sms_t {
-  std::string sender_msisdn;
-  std::string text;
-  uint64_t    scts;         // epoch seconds of original submission (preserved for TP-SCTS)
-  int         attempts = 0; // failed delivery attempts (bounded; not persisted)
-};
-
-// A message being delivered NOW to an attached subscriber. Transient (never persisted); the
-// persistent store-and-forward queue is never touched on the immediate-delivery path.
-struct outbox_sms_t {
-  uint64_t    imsi;
-  std::string sender_msisdn;
-  std::string text;
-  uint64_t    scts;
-  int         attempts = 0;
+  uint8_t     kind = 0;          // 0 = SMS-DELIVER, 1 = SMS-STATUS-REPORT
+  uint64_t    imsi = 0;          // destination IMSI (outbox items; queue items are keyed by the map)
+  std::string sender_msisdn;     // DELIVER: TP-OA (sender);  REPORT: TP-RA (recipient address)
+  std::string text;              // DELIVER: message text;    REPORT: unused
+  uint64_t    scts = 0;          // original submission time (TP-SCTS)
+  int         attempts = 0;      // failed delivery attempts (bounded; not persisted)
+  // --- delivery-report request carried by a DELIVER item (TP-SRR) ---
+  bool        srr = false;       // sender requested a status report
+  uint64_t    rep_imsi = 0;      // report recipient = original sender's IMSI
+  uint8_t     rep_mr = 0;        // TP-MR to echo (sender's original SUBMIT reference)
+  // --- SMS-STATUS-REPORT payload (REPORT item) ---
+  uint64_t    dt = 0;            // TP-DT discharge (delivery) time
+  uint8_t     st = 0;            // TP-ST status octet (0x00 delivered, 0x40+ permanent error)
 };
 
 class nas
@@ -184,6 +185,9 @@ public:
 
   // --- Mobile-terminated SMS (network -> UE), carried over NAS (TS 24.011 / 23.040) ---
   bool            send_mt_sms(const std::string& text, const std::string& sender, const std::string& smsc, uint64_t scts = 0);
+  // Mobile-terminated SMS-STATUS-REPORT to the original sender (TS 23.040 9.2.2.3).
+  bool            send_mt_status_report(uint8_t tp_mr, const std::string& ra, const std::string& smsc,
+                                        uint64_t scts, uint64_t dt, uint8_t st);
   bool            send_cp_ack(uint8_t ti_value, uint8_t ti_flag);
   bool            handle_mo_sms(const uint8_t* cp, uint32_t cp_len, uint8_t ti_value, uint8_t resp_flag);
   bool            send_cp_message(const uint8_t* cp, uint32_t cp_len);
@@ -195,19 +199,29 @@ public:
                                    uint8_t            rp_mr,
                                    uint64_t           scts,
                                    uint8_t*           out);
+  // Build a CP-DATA carrying an SMS-STATUS-REPORT (RP-DATA n->ms). Returns CP length.
+  static uint32_t build_status_report_cpdata(uint8_t tp_mr, const std::string& ra, const std::string& smsc,
+                                             uint8_t cp_ti, uint8_t rp_mr, uint64_t scts, uint64_t dt,
+                                             uint8_t st, uint8_t* out);
   static void start_sms_listener();
   static void sms_listener_thread();
   static void sms_delivery_worker(); // single SMSC engine: sequential send + await RP-ACK
-  // Send one message to an attached UE and block for its RP-ACK. 1=ack, 0=timeout, 2=error, -1=send failed.
-  static int  sms_deliver_one(nas* dest, uint64_t imsi, const std::string& sender, const std::string& text,
-                              uint64_t scts);
+  // Send one queued job (SMS-DELIVER or STATUS-REPORT) to an attached UE and block for its RP-ACK.
+  // Returns 1=ack, 0=timeout, 2=error, -1=send failed.
+  static int  sms_deliver_one(nas* dest, uint64_t imsi, const queued_sms_t& job);
   static void load_sms_routing();
   static void load_sms_queue();
   static void persist_sms_queue();                                        // caller must hold m_sms_mutex
-  static void route_mo_sms(uint64_t from_imsi, const std::string& to_msisdn, const std::string& text, uint64_t scts);
-  // Enqueue for delivery: deliver now if the IMSI is attached, else store-and-forward. Wakes the worker.
+  static void route_mo_sms(uint64_t from_imsi, const std::string& to_msisdn, const std::string& text,
+                           uint64_t scts, bool srr, uint8_t orig_mr);
+  // Enqueue a fully-built job: deliver now if its IMSI is attached, else store-and-forward. Wakes the worker.
+  static void sms_enqueue(uint64_t dest_imsi, const queued_sms_t& job);
+  // Build and enqueue an SMS-STATUS-REPORT for a delivered/failed DELIVER back to its original sender.
+  // st = 0x00 (delivered) or 0x40+ (permanent error). Must be called without holding m_sms_mutex.
+  static void sms_emit_report(const queued_sms_t& delivered, uint64_t recipient_imsi, uint8_t st);
+  // Convenience wrapper to enqueue an SMS-DELIVER (optionally carrying a status-report request).
   static void deliver_or_queue(uint64_t dest_imsi, const std::string& sender_msisdn, const std::string& text,
-                               uint64_t scts);
+                               uint64_t scts, bool srr = false, uint64_t rep_imsi = 0, uint8_t rep_mr = 0);
   // Called from the S1AP RX thread when an RP-ACK / RP-ERROR / CP-ERROR arrives; signals the worker.
   static void notify_sms_ack(uint64_t imsi, uint8_t rp_mr, bool success);
   uint8_t m_sms_cp_ti = 0; // per-UE CP transaction identifier (0..6), network-originated
@@ -215,7 +229,7 @@ public:
   static std::map<std::string, uint64_t>                m_msisdn_to_imsi;
   static std::map<uint64_t, std::string>                m_imsi_to_msisdn;
   static std::map<uint64_t, std::vector<queued_sms_t> > m_sms_queue;     // persistent store-and-forward
-  static std::deque<outbox_sms_t>                       m_sms_outbox;    // transient deliver-now (not persisted)
+  static std::deque<queued_sms_t>                       m_sms_outbox;    // transient deliver-now (not persisted)
   static std::map<uint64_t, int>                        m_sms_attach_budget; // per-attach delivery cap, per IMSI
   static std::mutex                                     m_sms_mutex;
   static std::condition_variable                        m_sms_work_cv; // "queue has new work / UE attached"
